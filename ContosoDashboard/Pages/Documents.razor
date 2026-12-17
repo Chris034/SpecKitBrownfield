@@ -1,0 +1,189 @@
+@page "/documents"
+@using ContosoDashboard.Models
+@using ContosoDashboard.Services
+@using Microsoft.AspNetCore.Authorization
+@using Microsoft.AspNetCore.Components.Forms
+@using System.Security.Claims
+@attribute [Authorize]
+@inject AuthenticationStateProvider AuthenticationStateProvider
+@inject DocumentService UploadService
+@inject IProjectService Projects
+@inject ILogger<Documents> Logger
+
+<PageTitle>My Documents - ContosoDashboard</PageTitle>
+
+<div class="container-fluid">
+    <h1 class="mb-4">My Documents</h1>
+    <div class="alert alert-warning">Training only: uploaded files are not scanned for malware.</div>
+    @if (error is not null)
+    {
+        <div class="alert alert-danger" role="alert">@error</div>
+    }
+    @if (userId > 0)
+    {
+        <div class="card mb-4">
+            <div class="card-body">
+                <h2 class="h5">Upload documents</h2>
+                <div class="row g-3">
+                    <div class="col-md-6"><label for="title" class="form-label">Title (required)</label>
+                        <input id="title" class="form-control" maxlength="200" @bind="title" /></div>
+                    <div class="col-md-6"><label for="category" class="form-label">Category (required)</label>
+                        <select id="category" class="form-select" @bind="category">
+                            <option value="">Select a category</option>
+                            @foreach (var item in DocumentService.Categories) { <option value="@item">@item</option> }
+                        </select></div>
+                    <div class="col-md-6"><label for="description" class="form-label">Description</label>
+                        <input id="description" class="form-control" maxlength="2000" @bind="description" /></div>
+                    <div class="col-md-6"><label for="tags" class="form-label">Tags</label>
+                        <input id="tags" class="form-control" maxlength="500" @bind="tags" /></div>
+                    <div class="col-md-6"><label for="project" class="form-label">Project</label>
+                        <select id="project" class="form-select" @bind="projectId">
+                            <option value="">Personal</option>
+                            @foreach (var project in projects) { <option value="@project.ProjectId">@project.Name</option> }
+                        </select></div>
+                    <div class="col-md-6"><label for="files" class="form-label">Files (25 MiB maximum each)</label>
+                        <InputFile id="files" @key="inputKey" OnChange="SelectFiles" multiple
+                                   accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.jpg,.jpeg,.png" disabled="@uploading" class="form-control" /></div>
+                </div>
+                <button class="btn btn-primary mt-3" @onclick="Upload" disabled="@uploading">Upload</button>
+                @if (uploading)
+                {
+                    <div class="mt-3" role="status">Uploading @currentFile: @progress%</div>
+                    <progress max="100" value="@progress" aria-label="Upload progress"></progress>
+                }
+                @foreach (var message in messages) { <p class="mt-2 mb-0">@message</p> }
+            </div>
+        </div>
+    }
+    @if (documents is null)
+    {
+        <p>Loading documents...</p>
+    }
+    else if (documents.Count == 0)
+    {
+        <p>No documents uploaded yet.</p>
+    }
+    else
+    {
+        <div class="table-responsive">
+            <table class="table">
+                <thead><tr><th>Title</th><th>Category</th><th>Uploaded (UTC)</th><th>Size</th><th>Project</th><th></th></tr></thead>
+                <tbody>
+                    @foreach (var document in documents)
+                    {
+                        <tr><td>@document.Title</td><td>@document.Category</td>
+                            <td>@document.UploadedAt.ToString("yyyy-MM-dd HH:mm")</td><td>@document.FileSize bytes</td>
+                            <td>@(document.Project?.Name ?? "Personal")</td>
+                            <td><a href="/documents/@document.DocumentId/download">Download</a></td></tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    }
+</div>
+
+@code {
+    private int userId;
+    private string title = "", category = "", description = "", tags = "";
+    private int? projectId;
+    private IReadOnlyList<IBrowserFile> files = Array.Empty<IBrowserFile>();
+    private List<Project> projects = new();
+    private List<Document>? documents;
+    private List<string> messages = new();
+    private string? error;
+    private string currentFile = "";
+    private int inputKey, progress;
+    private bool uploading;
+
+    protected override async Task OnInitializedAsync()
+    {
+        var state = await AuthenticationStateProvider.GetAuthenticationStateAsync();
+        if (!int.TryParse(state.User.FindFirstValue(ClaimTypes.NameIdentifier), out userId) || userId <= 0)
+        {
+            error = "Your session has no valid user identity. Please sign in again.";
+            documents = new();
+            return;
+        }
+        try
+        {
+            projects = await Projects.GetUserProjectsAsync(userId);
+            documents = await UploadService.GetOwnAsync(userId);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Unable to load documents for user {UserId}", userId);
+            error = "Unable to load documents. Please try again.";
+            documents = new();
+        }
+    }
+
+    private void SelectFiles(InputFileChangeEventArgs args) => files = args.GetMultipleFiles(int.MaxValue);
+
+    private async Task Upload()
+    {
+        messages.Clear();
+        error = null;
+        if (files.Count == 0) { error = "Select at least one file."; return; }
+        if (string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(category))
+        { error = "Title and category are required."; return; }
+        var uploadTitle = title;
+        var uploadCategory = category;
+        var uploadDescription = description;
+        var uploadTags = tags;
+        var uploadProjectId = projectId;
+        uploading = true;
+        try
+        {
+            foreach (var file in files)
+            {
+                var name = file.Name;
+                var size = file.Size;
+                var type = file.ContentType;
+                currentFile = name;
+                progress = 0;
+                try
+                {
+                    if (size <= 0 || size > DocumentService.MaxFileSize)
+                        throw new ArgumentException("Files must be non-empty and no larger than 25 MiB.");
+                    using var memory = new MemoryStream();
+                    await using (var stream = file.OpenReadStream(DocumentService.MaxFileSize))
+                    {
+                        var buffer = new byte[81920];
+                        int read;
+                        while ((read = await stream.ReadAsync(buffer)) > 0)
+                        {
+                            await memory.WriteAsync(buffer.AsMemory(0, read));
+                            progress = (int)(memory.Length * 100 / size);
+                            await InvokeAsync(StateHasChanged);
+                        }
+                    }
+                    memory.Position = 0;
+                    await UploadService.UploadAsync(userId, new DocumentUpload(uploadTitle, uploadCategory, uploadDescription,
+                        uploadTags, uploadProjectId, name, type, size), memory);
+                    messages.Add($"{name}: uploaded.");
+                }
+                catch (Exception ex) when (ex is ArgumentException or UnauthorizedAccessException)
+                {
+                    messages.Add($"{name}: {ex.Message}");
+                }
+                catch (Exception ex)
+                {
+                    Logger.LogError(ex, "Upload failed for user {UserId}", userId);
+                    messages.Add($"{name}: upload failed. Please try again.");
+                }
+            }
+            documents = await UploadService.GetOwnAsync(userId);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Unable to refresh documents for user {UserId}", userId);
+            error = "Unable to refresh the document list. Please reload the page.";
+        }
+        finally
+        {
+            files = Array.Empty<IBrowserFile>();
+            inputKey++;
+            uploading = false;
+        }
+    }
+}
